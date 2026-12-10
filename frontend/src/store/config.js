@@ -1,7 +1,7 @@
 import { reactive } from 'vue'
-import { getConfig } from '../api'
+import { getConfigMeta } from '../api'
 
-/** 全局共享的配置树状态（/api/config） */
+/** 全局共享的配置树状态（/api/config/meta，匿名可用的脱敏元数据） */
 export const configState = reactive({
   loaded: false,
   loading: false,
@@ -13,7 +13,7 @@ export async function loadConfig(force = false) {
   if (configState.loaded && !force) return
   configState.loading = true
   try {
-    const data = await getConfig()
+    const data = await getConfigMeta()
     configState.projects = (data && data.projects) || []
     configState.loaded = true
   } finally {

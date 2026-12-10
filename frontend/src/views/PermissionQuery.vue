@@ -279,15 +279,14 @@
                   @change="(checked) => toggleRow(rowData._rowKey, checked)"
                 />
                 <span v-else-if="column.kind === 'index'" class="grid-index">{{ rowIndex + 1 }}</span>
-                <el-button
-                  v-else-if="column.kind === 'operation'"
-                  type="danger"
-                  link
-                  size="small"
-                  @click="onRowDelete(rowData)"
-                >
-                  删除
-                </el-button>
+                <template v-else-if="column.kind === 'operation'">
+                  <el-tooltip v-if="!canEditRow(rowData)" content="无权编辑此行" placement="left">
+                    <span><el-button type="danger" link size="small" disabled>删除</el-button></span>
+                  </el-tooltip>
+                  <el-button v-else type="danger" link size="small" @click="onRowDelete(rowData)">
+                    删除
+                  </el-button>
+                </template>
                 <span v-else-if="column.col.type === 'scope'" class="grid-text" :title="displayScopeText(rowData)">
                   {{ rowData.scopeLabel || '—' }}<span v-if="!isBlank(rowData.scopeValue)" class="grid-sub">（{{ rowData.scopeValue }}）</span>
                 </span>
@@ -345,6 +344,7 @@ import SqlPreviewDialog from '../components/SqlPreviewDialog.vue'
 import ExecuteResultDialog from '../components/ExecuteResultDialog.vue'
 import { queryPermissions, previewSql, executeSql, extractErrorMessage } from '../api'
 import { loadConfig, collectPermissionLabels, collectScopeLabels } from '../store/config'
+import { requireLogin, callWithLogin, canEditRow, isUnauthorized } from '../store/auth'
 
 function createCascadeState() {
   return { projects: [], environments: [], databases: [], tableCodes: [] }
@@ -787,11 +787,20 @@ function pickItem(row) {
   }
 }
 
-async function openDeletePreview(items) {
-  if (!items.length) return
+async function openDeletePreview(list) {
+  if (!list.length) return
+  if (!(await requireLogin())) return
+  // 登录后才知道账户的编辑范围：含无权编辑的行时整体中止，由用户取消勾选后重试
+  const denied = list.filter((row) => !canEditRow(row)).length
+  if (denied) {
+    ElMessage.warning(list.length === 1 ? '当前账户无权编辑此记录'
+      : `所选 ${list.length} 条中有 ${denied} 条无权编辑，请取消勾选这些记录后重试`)
+    return
+  }
+  const items = list.map(pickItem)
   previewing.value = true
   try {
-    const data = await previewSql({ type: 'delete', items })
+    const data = await callWithLogin(() => previewSql({ type: 'delete', items }))
     previewGroups.value = data?.groups || []
     previewSkipped.value = data?.skipped || []
     previewUnsupported.value = data?.unsupported || []
@@ -807,16 +816,17 @@ async function openDeletePreview(items) {
 }
 
 function onRowDelete(row) {
-  openDeletePreview([pickItem(row)])
+  openDeletePreview([row])
 }
 
 function onBatchDelete() {
-  openDeletePreview(selection.value.map(pickItem))
+  openDeletePreview(selection.value)
 }
 
 async function onConfirmExecute(groups) {
   executing.value = true
   let results
+  let expired = false
   try {
     const data = await executeSql({ groups })
     results = data?.results || []
@@ -829,12 +839,18 @@ async function onConfirmExecute(groups) {
       rows: 0,
       error: msg
     }))
+    expired = isUnauthorized(e)
   } finally {
     executing.value = false
   }
   execResults.value = results
   dialogVisible.value = false
   resultVisible.value = true
+  if (expired) {
+    // 会话失效：结果弹窗展示失败原因，随后弹出登录框（等结果弹窗先打开，保证登录框在其上层）
+    await nextTick()
+    requireLogin()
+  }
 }
 
 /** 结果弹窗点「确定」后：刷新列表并清空已选 */

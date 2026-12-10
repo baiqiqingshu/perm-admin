@@ -8,3 +8,5 @@ config/permissions-remote-test.json
 *.log
 .idea/
 .vscode/
+config/accounts.json
+accounts.json

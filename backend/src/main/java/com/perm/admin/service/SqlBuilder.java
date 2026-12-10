@@ -1,5 +1,6 @@
 package com.perm.admin.service;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.perm.admin.config.ConfigModel.FieldMapping;
 import com.perm.admin.config.ConfigModel.PermTable;
 
@@ -18,8 +19,19 @@ public final class SqlBuilder {
     private SqlBuilder() {
     }
 
-    /** 一条待执行语句 */
-    public record Statement(String sql, String prepared, List<Object> params) {
+    /**
+     * 一条待执行语句。sig 仅在鉴权开启时由预览阶段填充（HMAC 签名），关闭时为 null 且不输出到响应。
+     */
+    public record Statement(String sql, String prepared, List<Object> params,
+                            @JsonInclude(JsonInclude.Include.NON_NULL) String sig) {
+
+        public Statement(String sql, String prepared, List<Object> params) {
+            this(sql, prepared, params, null);
+        }
+
+        public Statement withSig(String newSig) {
+            return new Statement(sql, prepared, params, newSig);
+        }
     }
 
     /**

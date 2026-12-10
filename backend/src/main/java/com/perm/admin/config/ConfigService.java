@@ -129,6 +129,29 @@ public class ConfigService {
         return tree;
     }
 
+    /**
+     * 公开元数据树（GET /api/config/meta）：与 maskedConfig 同树，但去掉敏感/内部字段——
+     * 数据库节点仅保留 code,name,permissionTables；权限表仅保留 code,name,tableName,scopes,permissions。
+     */
+    public JsonNode metaConfig() {
+        JsonNode tree = mapper.valueToTree(config);
+        for (JsonNode project : tree.path("projects")) {
+            for (JsonNode env : project.path("environments")) {
+                for (JsonNode db : env.path("databases")) {
+                    if (db.isObject()) {
+                        ((ObjectNode) db).retain("code", "name", "permissionTables");
+                    }
+                    for (JsonNode table : db.path("permissionTables")) {
+                        if (table.isObject()) {
+                            ((ObjectNode) table).retain("code", "name", "tableName", "scopes", "permissions");
+                        }
+                    }
+                }
+            }
+        }
+        return tree;
+    }
+
     private void maskPasswords(JsonNode node) {
         if (node == null) {
             return;

@@ -1,0 +1,20 @@
+{
+  "accounts": [
+    {
+      "username": "admin",
+      "password": "admin123",
+      "admin": true
+    },
+    {
+      "username": "zhangsan",
+      "password": "zhangsan123",
+      "projects": ["erp"],
+      "environments": ["dev", "test"],
+      "scopes": ["本部门", "仅本人"]
+    },
+    {
+      "username": "lisi",
+      "password": "lisi123456"
+    }
+  ]
+}

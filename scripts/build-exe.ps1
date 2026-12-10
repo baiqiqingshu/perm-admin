@@ -12,8 +12,10 @@
     release\perm-admin-v<版本>-windows-x64.zip  推荐分发包：单 exe + 外置配置 + perm-config skill/合并脚本/文档
     release\perm-admin\                       app-image 目录形态（整目录可分发，含 perm-admin.exe 与 skill）
     release\perm-admin\permissions.json       外置默认配置（编辑后重启或 /api/config/reload 生效）
+    release\perm-admin\accounts.example.json  编辑账户模板（复制为 accounts.json 放 exe 旁并重启即启用登录；不生成真实 accounts.json）
     release\perm-admin.exe                    便携单 exe（EVB 优先，缺则 7z SFX；文件名不可改）
     release\permissions.json                  单 exe 同款外置配置（与单 exe 同目录即生效）
+    release\accounts.example.json             编辑账户模板（同上；zip 内附带，accounts.json 被排除出单 exe 包且不随发布物生成）
     release\.agents\skills\perm-config\       随发布物附带的权限表接入 skill
 
 .EXAMPLE
@@ -56,6 +58,23 @@ function Write-ReleaseReadme($targetDir) {
 3. 浏览器访问 http://localhost:18917 （启动器通常会自动打开）。
 4. 修改 `permissions.json` 后，重启程序或调用 `POST /api/config/reload`。
 
+## 编辑账户（可选）
+
+默认不需要登录，所有人可查询、删除、新增权限。需要限制编辑时：把本目录的 `accounts.example.json` 复制为 `accounts.json`（与 `perm-admin.exe` 同目录；也可用环境变量 `PERM_ACCOUNTS` 或参数 `--perm.accounts=` 指定路径），按需修改后重启程序，即启用登录。
+
+`accounts.json` 的每个账户字段：
+
+- `username` / `password`：必填，用户名区分大小写。密码可直接写明文；在界面里修改密码后，程序会把它改写成哈希（手工改回明文即可重置）。
+- `admin`：可选，为 `true` 才能查看配置、重新加载配置（`POST /api/config/reload`）。
+- `projects` / `environments` / `scopes`：可选，该账户可编辑的项目、环境、数据范围。项目/环境可写 code 或名称，数据范围可写显示名或存储值；缺省或空数组 = 不限制。三项同时配置时为「且」关系；只写用户名和密码 = 可编辑全部。
+
+启用后的行为：
+
+- 未登录只能查询；删除/新增权限需要登录，且只能操作账户被允许的项目、环境、数据范围（超出范围的预览会被拒绝）。
+- 查看配置、重新加载配置需要 `admin` 账户；用 curl 调用 reload 时先 `POST /api/auth/login` 取 token，再带 `Authorization: Bearer <token>`。
+- 登录后可在右上角的用户菜单中修改自己的密码，修改会直接回写 `accounts.json`。
+- 修改 `accounts.json` 会自动热加载；删除 `accounts.json` 并重启程序即关闭登录。
+
 ## 接入新项目/权限表
 
 本包已经附带 `perm-config` skill 与配套工具：
@@ -78,9 +97,11 @@ function Copy-ReleaseSupportFiles($targetDir) {
     $skillSrcDir = Join-Path $root '.agents\skills\perm-config'
     $mergeScript = Join-Path $root 'scripts\add-perm-table.mjs'
     $designDoc = Join-Path $root 'docs\design.md'
+    $accountsExample = Join-Path $root 'config\accounts.example.json'
     Require $skillSrcDir 'perm-config skill 缺失'
     Require $mergeScript '权限表合并脚本缺失'
     Require $designDoc '设计文档缺失'
+    Require $accountsExample '编辑账户模板缺失'
 
     $skillTargetDir = Join-Path $targetDir '.agents\skills\perm-config'
     Get-ChildItem $skillSrcDir -Recurse -File | ForEach-Object {
@@ -96,6 +117,8 @@ function Copy-ReleaseSupportFiles($targetDir) {
     New-Item -ItemType Directory -Force $docTargetDir | Out-Null
     Copy-Item $mergeScript (Join-Path $scriptTargetDir 'add-perm-table.mjs') -Force
     Copy-Item $designDoc (Join-Path $docTargetDir 'design.md') -Force
+    # 只附带模板；绝不生成真实 accounts.json（用户自行复制并启用）
+    Copy-Item $accountsExample (Join-Path $targetDir 'accounts.example.json') -Force
     Write-ReleaseReadme $targetDir
 }
 
@@ -176,7 +199,8 @@ New-Item -ItemType Directory -Force $release | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "jpackage 失败 (exit $LASTEXITCODE)" }
 
 # 外置默认配置：放 app-image exe 同目录（仅目录形态分发用；
-# 单 exe 打包时会从 EVB/7z 包内排除 —— 包内虚拟副本会挡住用户放在 exe 旁的同名文件）
+# 单 exe 打包时会从 EVB/7z 包内排除 —— 包内虚拟副本会挡住用户放在 exe 旁的同名文件；
+# accounts.json（用户自建的编辑账户）与 accounts.example.json 模板同理排除，release 里也不生成 accounts.json）
 Copy-Item (Join-Path $root 'config\permissions.json') (Join-Path $appDir 'permissions.json') -Force
 Copy-ReleaseSupportFiles $appDir
 $appExe = Join-Path $appDir 'perm-admin.exe'
@@ -211,7 +235,7 @@ if ($evbConsole) {
                 [void]$sb.Append("<File><Type>3</Type><Name>$name</Name><Action>0</Action>" +
                     '<OverwriteDateTime>false</OverwriteDateTime><OverwriteAttributes>false</OverwriteAttributes><Files>' +
                     (ConvertTo-EvbNodes $_.FullName) + '</Files></File>')
-            } elseif ($_.FullName -ne $appExe -and $_.Name -ne 'permissions.json') {
+            } elseif ($_.FullName -ne $appExe -and $_.Name -notin @('permissions.json', 'accounts.json', 'accounts.example.json')) {
                 $path = [Security.SecurityElement]::Escape($_.FullName)
                 [void]$sb.Append("<File><Type>2</Type><Name>$name</Name><File>$path</File>" +
                     '<ActiveX>false</ActiveX><ActiveXInstall>false</ActiveXInstall><Action>0</Action>' +
@@ -253,7 +277,7 @@ if ($evbConsole) {
         $arc = Join-Path $release 'perm-admin.7z'
         $cfg = Join-Path $release 'perm-admin-sfx.txt'
         Push-Location $appDir
-        try { & "$szDir\7z.exe" a -t7z -mx=5 -y $arc '*' '-x!permissions.json' | Out-Null } finally { Pop-Location }
+        try { & "$szDir\7z.exe" a -t7z -mx=5 -y $arc '*' '-x!permissions.json' '-x!accounts.json' '-x!accounts.example.json' | Out-Null } finally { Pop-Location }
         [IO.File]::WriteAllText($cfg,
             ";!@Install@!UTF-8!`r`nTitle=`"perm-admin`"`r`nRunProgram=`"perm-admin.exe`"`r`n;!@InstallEnd@!`r`n",
             [Text.Encoding]::UTF8)
@@ -277,6 +301,7 @@ if (Test-Path $singleExe) {
     $zipInputs = @(
         $singleExe,
         (Join-Path $release 'permissions.json'),
+        (Join-Path $release 'accounts.example.json'),
         (Join-Path $release 'README.md'),
         (Join-Path $release '.agents'),
         (Join-Path $release 'scripts'),
@@ -293,7 +318,7 @@ if (Test-Path $singleExe) {
 Step '5/5 产物'
 Get-ChildItem $release -Recurse -File |
     Where-Object {
-        $_.Name -in @('perm-admin.exe', 'permissions.json', 'README.md', 'SKILL.md', 'add-perm-table.mjs', 'design.md') -or
+        $_.Name -in @('perm-admin.exe', 'permissions.json', 'accounts.example.json', 'README.md', 'SKILL.md', 'add-perm-table.mjs', 'design.md') -or
         $_.Name -like 'perm-admin-v*-windows-x64.zip'
     } |
     ForEach-Object { '{0,10:N1} MB  {1}' -f ($_.Length/1MB), $_.FullName.Replace("$release\", '') }

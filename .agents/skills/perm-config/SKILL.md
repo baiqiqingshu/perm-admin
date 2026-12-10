@@ -190,6 +190,14 @@ node scripts/add-perm-table.mjs --config /tmp/copy.json --file snippet.json  # �
 # 热重载配置（后端默认 18917）
 curl -X POST http://localhost:18917/api/config/reload
 
+# 若目录里存在 accounts.json（鉴权开启），reload 需要管理员 Bearer token：
+# 先登录取 token（响应 {"token":"...","user":{...}}，账户需 "admin": true），再带上 Authorization 头
+curl -X POST http://localhost:18917/api/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"username":"<admin账户>","password":"<密码>"}'
+curl -X POST http://localhost:18917/api/config/reload -H "Authorization: Bearer <token>"
+# 没有管理员账户时，直接重启程序即可（重启也会重新读取 permissions.json 与 accounts.json）
+
 # 验证 1：新表能查出数据
 curl -X POST http://localhost:18917/api/permissions/query \
   -H "Content-Type: application/json" \

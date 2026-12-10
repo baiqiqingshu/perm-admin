@@ -1,6 +1,9 @@
 package com.perm.admin.service;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.perm.admin.auth.AuthUser;
+import com.perm.admin.auth.EditGuard;
+import com.perm.admin.auth.StatementSigner;
 import com.perm.admin.common.ApiException;
 import com.perm.admin.config.ConfigModel.DatabaseNode;
 import com.perm.admin.config.ConfigModel.FieldMapping;
@@ -40,10 +43,13 @@ public class PermissionService {
 
     private final ConfigService configService;
     private final DataSourceManager dataSourceManager;
+    private final StatementSigner statementSigner;
 
-    public PermissionService(ConfigService configService, DataSourceManager dataSourceManager) {
+    public PermissionService(ConfigService configService, DataSourceManager dataSourceManager,
+                             StatementSigner statementSigner) {
         this.configService = configService;
         this.dataSourceManager = dataSourceManager;
+        this.statementSigner = statementSigner;
     }
 
     // ---------- DTO ----------
@@ -86,7 +92,8 @@ public class PermissionService {
                             List<ExecStatement> statements) {
     }
 
-    public record ExecStatement(String sql, String prepared, List<Object> params) {
+    /** sig：预览阶段签发的语句签名，仅鉴权开启时要求且校验。 */
+    public record ExecStatement(String sql, String prepared, List<Object> params, String sig) {
     }
 
     // ---------- 查询 ----------
@@ -263,30 +270,38 @@ public class PermissionService {
 
     // ---------- 预览 ----------
 
-    public Map<String, Object> preview(PreviewRequest req) {
+    /**
+     * @param user 当前登录账户；null 表示鉴权关闭（不做任何编辑权限校验，响应不含 sig，与旧版完全一致）。
+     *             非 null 时严格校验 项目/环境/数据范围（任一违规整体 403），并给每条语句签发 sig。
+     */
+    public Map<String, Object> preview(PreviewRequest req, AuthUser user) {
         if (req == null || !hasText(req.type())) {
             throw ApiException.badRequest("type 必填（insert 或 delete）");
         }
         return switch (req.type()) {
-            case "delete" -> previewDelete(req);
-            case "insert" -> previewInsert(req);
+            case "delete" -> previewDelete(req, user);
+            case "insert" -> previewInsert(req, user);
             default -> throw ApiException.badRequest("不支持的预览类型: " + req.type());
         };
     }
 
-    private Map<String, Object> previewDelete(PreviewRequest req) {
+    private Map<String, Object> previewDelete(PreviewRequest req, AuthUser user) {
         if (req.items() == null || req.items().isEmpty()) {
             throw ApiException.badRequest("删除预览 items 不能为空");
         }
+        EditGuard guard = new EditGuard(user);
         Map<String, GroupAcc> groups = new LinkedHashMap<>();
         for (DeleteItem item : req.items()) {
             ResolvedTable rt = resolveUnique(item.project(), item.environment(),
                     item.database(), item.tableCode());
+            guard.checkTable(rt);
+            guard.checkScope(rt.table().scopes, item.scopeValue(), null);
             SqlBuilder.Statement st = SqlBuilder.buildDelete(rt.table(), item.personId(),
                     item.personName(), item.scopeValue(), item.permissionValue());
             acc(groups, rt).statements.add(st);
         }
-        return Map.of("groups", toGroupDtos(groups));
+        guard.assertAllowed();
+        return Map.of("groups", toGroupDtos(groups, user));
     }
 
     /**
@@ -299,9 +314,9 @@ public class PermissionService {
      *   已存在 -> 记入 skipped 不生成 INSERT；查询失败记 errors 并照常生成（不整体失败）。
      * - persons 为空/无目标表/全部 label 不受支持 -> 200 + 空 groups（persons 字段缺失才 400）。
      */
-    private Map<String, Object> previewInsert(PreviewRequest req) {
+    private Map<String, Object> previewInsert(PreviewRequest req, AuthUser user) {
         if (req.rows() != null) {
-            return previewInsertRows(req);
+            return previewInsertRows(req, user);
         }
         if (req.persons() == null) {
             throw ApiException.badRequest("新增预览 persons 不能为空");
@@ -321,6 +336,20 @@ public class PermissionService {
         List<ResolvedTable> targets = resolveTargets(req);
         List<String> personIds = req.persons().stream()
                 .map(Person::id).filter(Objects::nonNull).distinct().toList();
+
+        // 鉴权开启：先校验全部命中的目标表（项目/环境）与解析出的数据范围，任一违规整体 403（先于去重查询）
+        EditGuard guard = new EditGuard(user);
+        if (guard.enabled()) {
+            for (ResolvedTable rt : targets) {
+                guard.checkTable(rt);
+                List<Sel> checkScopes = resolveOptions(rt.table().scopes, scopeReqs, rawScope,
+                        rt.database().code, rt.table().tableName, "scope", new ArrayList<>());
+                for (Sel s : checkScopes) {
+                    guard.checkScope(rt.table().scopes, s.value(), s.display());
+                }
+            }
+            guard.assertAllowed();
+        }
 
         Map<String, GroupAcc> groups = new LinkedHashMap<>();
         List<Map<String, Object>> skipped = new ArrayList<>();
@@ -370,7 +399,7 @@ public class PermissionService {
         }
 
         Map<String, Object> resp = new LinkedHashMap<>();
-        resp.put("groups", toGroupDtos(groups));
+        resp.put("groups", toGroupDtos(groups, user));
         resp.put("skipped", skipped);
         resp.put("unsupported", unsupported);
         resp.put("errors", errors);
@@ -380,7 +409,8 @@ public class PermissionService {
     private record InsertGrant(ResolvedTable target, Person person, Sel permission, Sel scope) {
     }
 
-    private Map<String, Object> previewInsertRows(PreviewRequest req) {
+    private Map<String, Object> previewInsertRows(PreviewRequest req, AuthUser user) {
+        EditGuard guard = new EditGuard(user);
         List<InsertGrant> grants = new ArrayList<>();
         List<Map<String, Object>> unsupported = new ArrayList<>();
         for (int i = 0; i < req.rows().size(); i++) {
@@ -398,6 +428,7 @@ public class PermissionService {
             String permission = rowText(row, "permissionLabel", line, false);
             String scope = rowText(row, "scopeLabel", line, false);
             List<ResolvedTable> targets = resolveRowTargets(req, row, line);
+            targets.forEach(guard::checkTable);
             List<String> permReqs = permission != null ? List.of(permission)
                     : req.permissions() != null ? req.permissions() : req.permissionLabels();
             List<String> scopeReqs = scope != null ? List.of(scope)
@@ -416,6 +447,9 @@ public class PermissionService {
                         ? strictRowOptions(table.scopes, scope, line, "scopeLabel")
                         : resolveOptions(table.scopes, scopeReqs, req.scopes() != null,
                                 rt.database().code, table.tableName, "scope", unsupported);
+                for (Sel selectedScope : scopes) {
+                    guard.checkScope(table.scopes, selectedScope.value(), selectedScope.display());
+                }
                 for (Sel perm : perms) {
                     for (Sel selectedScope : scopes) {
                         grants.add(new InsertGrant(rt, person, perm, selectedScope));
@@ -426,6 +460,8 @@ public class PermissionService {
                 throw rowError(line, "权限、数据范围和目标表无有效匹配");
             }
         }
+        // 鉴权开启：任一目标表（项目/环境）或数据范围越权 -> 整体 403（先于去重查询）
+        guard.assertAllowed();
 
         Map<String, GroupAcc> groups = new LinkedHashMap<>();
         Map<String, List<InsertGrant>> byTable = new LinkedHashMap<>();
@@ -457,7 +493,7 @@ public class PermissionService {
             }
         }
         Map<String, Object> resp = new LinkedHashMap<>();
-        resp.put("groups", toGroupDtos(groups));
+        resp.put("groups", toGroupDtos(groups, user));
         resp.put("skipped", skipped);
         resp.put("unsupported", unsupported);
         resp.put("errors", errors);
@@ -629,10 +665,20 @@ public class PermissionService {
         return groups.computeIfAbsent(key, k -> new GroupAcc(k, d.code, d.name, d.jdbcUrl, t.tableName));
     }
 
-    private List<GroupDto> toGroupDtos(Map<String, GroupAcc> groups) {
+    /** user 非 null（鉴权开启）时给每条语句签发 sig（绑定 username + dbCode + prepared + params）。 */
+    private List<GroupDto> toGroupDtos(Map<String, GroupAcc> groups, AuthUser user) {
         return groups.values().stream()
-                .map(g -> new GroupDto(g.key, g.dbCode, g.dbName, g.jdbcUrl, g.tableName, g.statements))
+                .map(g -> new GroupDto(g.key, g.dbCode, g.dbName, g.jdbcUrl, g.tableName,
+                        user == null ? g.statements : signAll(g, user)))
                 .toList();
+    }
+
+    private List<SqlBuilder.Statement> signAll(GroupAcc g, AuthUser user) {
+        List<SqlBuilder.Statement> signed = new ArrayList<>(g.statements.size());
+        for (SqlBuilder.Statement st : g.statements) {
+            signed.add(st.withSig(statementSigner.sign(user, g.dbCode, st.prepared(), st.params())));
+        }
+        return signed;
     }
 
     private static class GroupAcc {
@@ -654,9 +700,16 @@ public class PermissionService {
 
     // ---------- 执行 ----------
 
-    public Map<String, Object> execute(ExecRequest req) {
+    /**
+     * @param user 当前登录账户；null 表示鉴权关闭（不校验 sig，行为与旧版一致）。
+     *             非 null 时每条语句必须带预览签发且校验通过的 sig，否则整个请求 403（先于任何执行）。
+     */
+    public Map<String, Object> execute(ExecRequest req, AuthUser user) {
         if (req == null || req.groups() == null || req.groups().isEmpty()) {
             throw ApiException.badRequest("执行请求 groups 不能为空");
+        }
+        if (user != null) {
+            verifySignatures(req, user);
         }
         List<Map<String, Object>> results = new ArrayList<>();
         for (ExecGroup g : req.groups()) {
@@ -671,6 +724,43 @@ public class PermissionService {
             results.add(runGroup(ds, key, g));
         }
         return Map.of("results", results);
+    }
+
+    /**
+     * 先逐条验 HMAC（绑定用户名、当前权限摘要、dbCode、prepared、params、签发时间）；
+     * 任一语句 HMAC 不通过 -> 统一文案 403；全部 HMAC 通过但存在过期 sig -> 过期文案 403。
+     * 用户权限在预览后变化会导致 HMAC 不匹配，与篡改使用同一文案。
+     */
+    private void verifySignatures(ExecRequest req, AuthUser user) {
+        boolean expired = false;
+        for (ExecGroup g : req.groups()) {
+            if (g == null) {
+                throw unauthorizedStatement();
+            }
+            if (g.statements() == null) {
+                continue;
+            }
+            for (ExecStatement s : g.statements()) {
+                if (s == null) {
+                    throw unauthorizedStatement();
+                }
+                StatementSigner.Result r = statementSigner.verify(user, g.dbCode(), s.prepared(),
+                        s.params(), s.sig());
+                if (r == StatementSigner.Result.INVALID) {
+                    throw unauthorizedStatement();
+                }
+                if (r == StatementSigner.Result.EXPIRED) {
+                    expired = true;
+                }
+            }
+        }
+        if (expired) {
+            throw new ApiException(403, "预览已过期，请重新预览后执行");
+        }
+    }
+
+    private static ApiException unauthorizedStatement() {
+        return new ApiException(403, "语句未经预览授权，请重新预览后执行");
     }
 
     /** 每组一个事务：全成功 commit，任一失败 rollback 并记录 error，继续处理后续组。 */

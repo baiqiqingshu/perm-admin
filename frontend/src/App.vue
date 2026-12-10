@@ -27,20 +27,45 @@
         </nav>
 
         <div class="actions">
-          <el-tooltip content="重新加载配置" placement="bottom" :show-after="300">
-            <button
-              type="button"
-              class="icon-btn"
-              :class="{ spinning: configState.loading }"
-              aria-label="重新加载配置"
-              @click="onRefresh"
-            >
-              <el-icon :size="17"><Refresh /></el-icon>
-            </button>
-          </el-tooltip>
-          <el-button @click="drawerVisible = true">
-            <el-icon><Setting /></el-icon>&nbsp;查看配置
-          </el-button>
+          <template v-if="showConfigActions">
+            <el-tooltip content="重新加载配置" placement="bottom" :show-after="300">
+              <button
+                type="button"
+                class="icon-btn"
+                :class="{ spinning: refreshing || configState.loading }"
+                aria-label="重新加载配置"
+                @click="onRefresh"
+              >
+                <el-icon :size="17"><Refresh /></el-icon>
+              </button>
+            </el-tooltip>
+            <el-button @click="drawerVisible = true">
+              <el-icon><Setting /></el-icon>&nbsp;查看配置
+            </el-button>
+          </template>
+          <template v-if="authState.enabled">
+            <el-button v-if="!authState.loggedIn" @click="requireLogin">
+              <el-icon><User /></el-icon>&nbsp;登录
+            </el-button>
+            <el-dropdown v-else trigger="click" @command="onAccountCommand">
+              <button type="button" class="account-btn" aria-label="账号菜单">
+                <span class="account-avatar" aria-hidden="true">{{ userInitial }}</span>
+                <span class="account-name">{{ authState.user?.username }}</span>
+                <el-tag v-if="authState.user?.admin" size="small" effect="plain">管理员</el-tag>
+                <el-icon :size="12" class="account-caret"><ArrowDown /></el-icon>
+              </button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="password">
+                    <el-icon><Key /></el-icon>修改密码
+                  </el-dropdown-item>
+                  <el-dropdown-item command="logout" divided>
+                    <el-icon><SwitchButton /></el-icon>退出登录
+                  </el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+          </template>
         </div>
       </div>
     </header>
@@ -53,19 +78,32 @@
     </main>
 
     <ConfigDrawer v-model="drawerVisible" />
+    <LoginDialog />
+    <PasswordDialog v-model="passwordVisible" />
   </div>
 </template>
 
 <script setup>
-import { reactive, ref, watch, onMounted } from 'vue'
+import { reactive, ref, computed, watch, onMounted } from 'vue'
+import { ElMessage } from 'element-plus'
 import PermissionQuery from './views/PermissionQuery.vue'
 import PermissionAdd from './views/PermissionAdd.vue'
 import ConfigDrawer from './components/ConfigDrawer.vue'
+import LoginDialog from './components/LoginDialog.vue'
+import PasswordDialog from './components/PasswordDialog.vue'
 import { configState, loadConfig } from './store/config'
+import { authState, loadAuth, logout, requireLogin, canEditConfig } from './store/auth'
+import { reloadConfig } from './api'
 
 const activeTab = ref('query')
 const drawerVisible = ref(false)
+const passwordVisible = ref(false)
+const refreshing = ref(false)
 const mountedTabs = reactive({ query: true, add: false })
+
+// 鉴权状态未加载完成前不渲染配置入口，避免开启鉴权时管理员按钮一闪而过
+const showConfigActions = computed(() => authState.loaded && canEditConfig())
+const userInitial = computed(() => (authState.user?.username || '?').slice(0, 1).toUpperCase())
 
 const navItems = [
   { name: 'query', label: '权限查询', icon: 'Search' },
@@ -76,10 +114,39 @@ watch(activeTab, (tab) => {
   mountedTabs[tab] = true
 })
 
-onMounted(() => loadConfig())
+// 退出登录/会话失效后不再具备查看配置权限：关闭已打开的配置抽屉
+watch(
+  () => canEditConfig(),
+  (ok) => {
+    if (!ok) drawerVisible.value = false
+  }
+)
 
-function onRefresh() {
-  loadConfig(true)
+onMounted(async () => {
+  await loadAuth()
+  loadConfig()
+})
+
+async function onRefresh() {
+  if (refreshing.value) return
+  refreshing.value = true
+  try {
+    await reloadConfig()
+    // 账户文件随 reload 一并重载，同步刷新当前账户的权限范围
+    await Promise.all([loadConfig(true), loadAuth()])
+    ElMessage.success('配置已重载')
+  } finally {
+    refreshing.value = false
+  }
+}
+
+async function onAccountCommand(cmd) {
+  if (cmd === 'password') {
+    passwordVisible.value = true
+  } else if (cmd === 'logout') {
+    await logout()
+    ElMessage.success('已退出登录')
+  }
 }
 </script>
 
@@ -216,6 +283,48 @@ function onRefresh() {
 }
 .icon-btn.spinning .el-icon {
   animation: spin 0.9s linear infinite;
+}
+.account-btn {
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: none;
+  border-radius: var(--radius-md);
+  padding: 0 10px 0 6px;
+  background: transparent;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-700);
+  cursor: pointer;
+  transition: background-color var(--dur) var(--ease), color var(--dur) var(--ease);
+}
+.account-btn:hover {
+  background: var(--el-fill-color-light);
+  color: var(--ink-900);
+}
+.account-avatar {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--brand-700);
+  background: var(--brand-50);
+  border: 1px solid var(--brand-100);
+}
+.account-name {
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.account-caret {
+  color: var(--ink-400);
 }
 @keyframes spin {
   to {

@@ -75,7 +75,7 @@
               <div class="opt-row">
                 <span class="opt-label">{{ o.name }}<span class="opt-code">{{ o.code }}</span></span>
                 <span class="opt-meta" :class="{ warn: o.disabled }">
-                  {{ o.disabled ? '不含所选权限/范围' : `${o.count} 表` }}
+                  {{ o.denied ? '无权编辑' : o.disabled ? '不含所选权限/范围' : `${o.count} 表` }}
                 </span>
               </div>
             </el-option>
@@ -106,7 +106,7 @@
               <div class="opt-row">
                 <span class="opt-label">{{ o.name }}<span class="opt-code">{{ o.code }}</span></span>
                 <span class="opt-meta" :class="{ warn: o.disabled }">
-                  {{ o.disabled ? '不含所选权限/范围' : `${o.count} 表` }}
+                  {{ o.denied ? '无权编辑' : o.disabled ? '不含所选权限/范围' : `${o.count} 表` }}
                 </span>
               </div>
             </el-option>
@@ -235,10 +235,13 @@
               :key="o.label"
               :value="o.label"
               :label="o.label"
+              :disabled="o.disabled"
             >
               <div class="opt-row">
                 <span class="opt-label">{{ o.label }}</span>
-                <span class="opt-meta">{{ o.count }} 表</span>
+                <span class="opt-meta" :class="{ warn: o.disabled }">
+                  {{ o.disabled ? '无权编辑' : `${o.count} 表` }}
+                </span>
               </div>
             </el-option>
           </SelectAllMultiSelect>
@@ -312,13 +315,22 @@
 </template>
 
 <script setup>
-import { reactive, ref, computed, watch, onMounted } from 'vue'
+import { reactive, ref, computed, watch, nextTick, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import SqlPreviewDialog from '../components/SqlPreviewDialog.vue'
 import ExecuteResultDialog from '../components/ExecuteResultDialog.vue'
 import SelectAllMultiSelect from '../components/SelectAllMultiSelect.vue'
 import { previewSql, executeSql, extractErrorMessage } from '../api'
 import { loadConfig, collectTableEntries } from '../store/config'
+import {
+  requireLogin,
+  callWithLogin,
+  isUnauthorized,
+  isRestricted,
+  canEditProject,
+  canEditEnvironment,
+  canEditScopeLabel
+} from '../store/auth'
 
 const personsText = ref('')
 
@@ -453,8 +465,11 @@ const qualifies = (e) =>
   (colEnabled('permissionLabel') || permLabels.value.every((l) => e.permLabels.has(l))) &&
   (colEnabled('scopeLabel') || scopeLabels.value.every((l) => e.scopeLabels.has(l)))
 
+/** 受限账户只能写入其可编辑的项目/环境（鉴权关闭或不受限时恒为 true） */
+const canEditEntry = (e) => canEditProject(e.project, e.projectName) && canEditEnvironment(e.env, e.envName)
+
 /** 最终将被写入的 (db, table) 目标 */
-const effective = computed(() => entries.value.filter((e) => inTables(e) && qualifies(e)))
+const effective = computed(() => entries.value.filter((e) => inTables(e) && qualifies(e) && canEditEntry(e)))
 
 /* ---------- 选项构建（按 code 去重 + 合格性禁用） ---------- */
 function buildOptions(list, keyOf, nameOf, extraOf) {
@@ -477,10 +492,14 @@ const projectOptions = computed(() =>
     entries.value,
     (e) => e.project,
     (e) => e.projectName
-  ).map((o) => ({
-    ...o,
-    disabled: labelsActive.value && !entries.value.some((e) => e.project === o.code && qualifies(e))
-  }))
+  ).map((o) => {
+    const denied = !canEditProject(o.code, o.name)
+    return {
+      ...o,
+      denied,
+      disabled: denied || (labelsActive.value && !entries.value.some((e) => e.project === o.code && qualifies(e)))
+    }
+  })
 )
 
 const envVisible = computed(() => entries.value.filter(inProjects))
@@ -489,10 +508,14 @@ const envOptions = computed(() =>
     envVisible.value,
     (e) => e.env,
     (e) => e.envName
-  ).map((o) => ({
-    ...o,
-    disabled: labelsActive.value && !envVisible.value.some((e) => e.env === o.code && qualifies(e))
-  }))
+  ).map((o) => {
+    const denied = !canEditEnvironment(o.code, o.name)
+    return {
+      ...o,
+      denied,
+      disabled: denied || (labelsActive.value && !envVisible.value.some((e) => e.env === o.code && qualifies(e)))
+    }
+  })
 )
 
 const dbVisible = computed(() => entries.value.filter(inEnvs))
@@ -535,7 +558,9 @@ function labelOptions(field) {
   return [...map.entries()].map(([label, count]) => ({ label, count }))
 }
 const permLabelOptions = computed(() => labelOptions('permLabels'))
-const scopeLabelOptions = computed(() => labelOptions('scopeLabels'))
+const scopeLabelOptions = computed(() =>
+  labelOptions('scopeLabels').map((o) => ({ ...o, disabled: !canEditScopeLabel(o.label) }))
+)
 
 /* ---------- 自动取消勾选 ---------- */
 function setIfDiff(arr, next) {
@@ -651,13 +676,38 @@ async function onPreview() {
     ElMessage.warning('请选择数据范围显示名，或勾选「数据范围」批量列由每行提供')
     return
   }
+  // 登录后才知道账户的编辑范围，以下依赖编辑范围的校验必须在登录之后
+  if (!(await requireLogin())) return
+  const deniedScopes = colEnabled('scopeLabel') ? [] : scopeLabels.value.filter((l) => !canEditScopeLabel(l))
+  if (deniedScopes.length) {
+    ElMessage.warning(`无权编辑数据范围「${deniedScopes.join('、')}」，请取消勾选后重试`)
+    return
+  }
   if (!effective.value.length) {
     ElMessage.warning('当前条件未命中任何权限表')
     return
   }
+  // 账户在某级有限制且该级未选时，"留空 = 全部"展开为"全部我可编辑的"（后端对越权严格拒绝，不会静默过滤）
+  const levelTargets = (selected, limitKey, codeOf, canEdit) =>
+    selected.length || !isRestricted(limitKey)
+      ? [...selected]
+      : [...new Set(entries.value.filter(canEdit).map(codeOf))]
+  const projects = colEnabled('projectName')
+    ? []
+    : levelTargets(sel.projects, 'projects', (e) => e.project, (e) => canEditProject(e.project, e.projectName))
+  const envs = colEnabled('environmentName')
+    ? []
+    : levelTargets(sel.envs, 'environments', (e) => e.env, (e) => canEditEnvironment(e.env, e.envName))
+  if (
+    (!colEnabled('projectName') && isRestricted('projects') && !projects.length) ||
+    (!colEnabled('environmentName') && isRestricted('environments') && !envs.length)
+  ) {
+    ElMessage.warning('当前账户在配置中没有可编辑的项目或环境')
+    return
+  }
   const targets = {}
-  if (!colEnabled('projectName') && sel.projects.length) targets.projects = [...sel.projects]
-  if (!colEnabled('environmentName') && sel.envs.length) targets.environments = [...sel.envs]
+  if (projects.length) targets.projects = projects
+  if (envs.length) targets.environments = envs
   if (!colEnabled('databaseName') && sel.dbs.length) targets.databases = [...sel.dbs]
   if (!colEnabled('tableTitle') && sel.tables.length) targets.tableCodes = [...sel.tables]
 
@@ -672,7 +722,7 @@ async function onPreview() {
 
   previewing.value = true
   try {
-    const data = await previewSql(payload)
+    const data = await callWithLogin(() => previewSql(payload))
     previewGroups.value = data?.groups || []
     previewSkipped.value = data?.skipped || []
     previewUnsupported.value = data?.unsupported || []
@@ -690,6 +740,7 @@ async function onPreview() {
 async function onConfirmExecute(groups) {
   executing.value = true
   let results
+  let expired = false
   try {
     const data = await executeSql({ groups })
     results = data?.results || []
@@ -702,12 +753,18 @@ async function onConfirmExecute(groups) {
       rows: 0,
       error: msg
     }))
+    expired = isUnauthorized(e)
   } finally {
     executing.value = false
   }
   execResults.value = results
   dialogVisible.value = false
   resultVisible.value = true
+  if (expired) {
+    // 会话失效：结果弹窗展示失败原因，随后弹出登录框（等结果弹窗先打开，保证登录框在其上层）
+    await nextTick()
+    requireLogin()
+  }
 }
 
 /** 结果弹窗点「确定」后：全部成功仅清除人员输入，保留目标/权限/范围/批量列勾选 */
